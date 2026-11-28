@@ -290,7 +290,13 @@ export default function App() {
 
     void playJapaneseAudio(text, 'Kore', () => {
       setLoadingAudioId((curr) => (curr === audioKey ? null : curr));
-    }).finally(() => {
+    })
+      .then((result) => {
+        if (result.source === 'fallback') {
+          showTransientStatus('Using device voice (Gemini audio limit reached or offline)');
+        }
+      })
+      .finally(() => {
       setLoadingAudioId((curr) => (curr === audioKey ? null : curr));
       setPlayingAudioId((curr) => {
         if (curr === audioKey) {
@@ -300,7 +306,7 @@ export default function App() {
         return curr;
       });
     });
-  }, []);
+  }, [showTransientStatus]);
 
   // CRUD operations (Cloud Firestore when signed in, localStorage when guest)
   const handleUpdateEntry = useCallback(

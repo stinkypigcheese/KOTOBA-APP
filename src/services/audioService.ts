@@ -12,7 +12,7 @@ interface CachedAudioRecord {
   updatedAt: number;
 }
 
-const DB_NAME = 'kotoba_tts_audio_cache_v1';
+const DB_NAME = 'kotoba_tts_audio_cache_v2';
 const STORE_NAME = 'clips';
 const DB_VERSION = 1;
 
@@ -477,10 +477,16 @@ export async function playJapaneseAudio(
   stopAllAudio();
   const mySeq = playbackSeq;
 
+  let playbackStarted = false;
+  const markStarted = () => {
+    playbackStarted = true;
+    onPlaybackStart?.();
+  };
+
   try {
     // Ultra-fast path: already decoded in memory
     if (decodedBufferCache.has(cacheKey) && rawBufferCache.has(cacheKey)) {
-      await playWithWebAudio(cacheKey, rawBufferCache.get(cacheKey)!, mySeq, onPlaybackStart);
+      await playWithWebAudio(cacheKey, rawBufferCache.get(cacheKey)!, mySeq, markStarted);
       return { source: mySeq === playbackSeq ? 'gemini' : 'cancelled' };
     }
 
@@ -490,18 +496,20 @@ export async function playJapaneseAudio(
     }
 
     try {
-      await playWithWebAudio(cacheKey, clip, mySeq, onPlaybackStart);
+      await playWithWebAudio(cacheKey, clip, mySeq, markStarted);
     } catch {
-      if (mySeq !== playbackSeq) return { source: 'cancelled' };
-      await playWithHtmlAudioElement(clip, mySeq, onPlaybackStart);
+      if (playbackStarted || mySeq !== playbackSeq) {
+        return { source: playbackStarted ? 'gemini' : 'cancelled' };
+      }
+      await playWithHtmlAudioElement(clip, mySeq, markStarted);
     }
 
     return { source: mySeq === playbackSeq ? 'gemini' : 'cancelled' };
   } catch {
-    if (mySeq !== playbackSeq) {
-      return { source: 'cancelled' };
+    if (playbackStarted || mySeq !== playbackSeq) {
+      return { source: playbackStarted ? 'gemini' : 'cancelled' };
     }
-    await playWithBrowserSpeechSynthesis(spokenText, mySeq, onPlaybackStart);
+    await playWithBrowserSpeechSynthesis(spokenText, mySeq, markStarted);
     return { source: mySeq === playbackSeq ? 'fallback' : 'cancelled' };
   }
 }

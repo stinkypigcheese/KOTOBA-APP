@@ -184,12 +184,15 @@ export function getUniqueCategories(entries: KotobaEntry[]): string[] {
 }
 
 /**
- * Strips parenthetical furigana hints like "食べる (たべる)" -> "食べる"
+ * Strips parenthetical or bracketed reading/translation hints like
+ * "食べる (たべる)", "たべる (食べる)", "食べる (taberu)", or "食べる [たべる]"
  * so Japanese TTS pronounces the word once naturally instead of twice.
  */
 export function extractSpokenJapanese(text: string): string {
   const cleaned = text
-    .replace(/\s*[（(][ぁ-ゖァ-ヺー・\s]+[）)]/g, '')
+    .replace(/\s*[（(][^）)]*[）)]/g, '')
+    .replace(/\s*[【\[][^】\]]*[】\]]/g, '')
+    .replace(/\s+/g, ' ')
     .trim();
   return cleaned || text.trim();
 }

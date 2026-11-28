@@ -78,9 +78,12 @@ test('filterEntries filters by search, week, category, and drillWeakOnly', () =>
   assert.equal(greetings.length, 2);
 });
 
-test('extractSpokenJapanese strips parenthetical Kana reading hints for natural TTS', () => {
+test('extractSpokenJapanese strips parenthetical and bracketed hints for single natural TTS playback', () => {
   assert.equal(extractSpokenJapanese('食べる (たべる)'), '食べる');
   assert.equal(extractSpokenJapanese('飲む（のむ）'), '飲む');
+  assert.equal(extractSpokenJapanese('たべる (食べる)'), 'たべる');
+  assert.equal(extractSpokenJapanese('食べる (taberu)'), '食べる');
+  assert.equal(extractSpokenJapanese('食べる [たべる]'), '食べる');
   assert.equal(extractSpokenJapanese('おはようございます'), 'おはようございます');
 });
 
