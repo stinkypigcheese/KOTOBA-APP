@@ -109,6 +109,8 @@ function getAiClient(): GoogleGenAI {
     apiKey,
     apiVersion: 'v1beta',
     httpOptions: {
+      timeout: 12000,
+      retryOptions: { attempts: 1 },
       headers: {
         'User-Agent': 'aistudio-build',
       },
