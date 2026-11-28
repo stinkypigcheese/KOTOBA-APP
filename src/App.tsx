@@ -32,6 +32,7 @@ import {
   subscribeUserEntries,
   updateCloudEntry,
   updateCloudMastery,
+  upsertCloudEntriesBatch,
 } from './services/kotobaStore';
 import {
   createStarterEntries,
@@ -64,7 +65,7 @@ export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
-  const [fatalError, setFatalError] = useState<Error | null>(null);
+  const [cloudError, setCloudError] = useState<{ message: string; detail?: string } | null>(null);
 
   // Study view & preferences (locked to Dark Mode, normal 1.0x speed)
   const [activeView, setActiveView] = useState<ActiveView>('notes');
@@ -86,6 +87,7 @@ export default function App() {
   const [loadingAudioId, setLoadingAudioId] = useState<string | null>(null);
   const playingAudioIdRef = useRef<string | null>(null);
   const userRef = useRef<User | null>(null);
+  const entriesRef = useRef<KotobaEntry[]>(entries);
 
   useEffect(() => {
     playingAudioIdRef.current = playingAudioId;
@@ -95,10 +97,37 @@ export default function App() {
     userRef.current = user;
   }, [user]);
 
-  // Propagate fatal Firestore errors to ErrorBoundary
-  if (fatalError) {
-    throw fatalError;
-  }
+  useEffect(() => {
+    entriesRef.current = entries;
+  }, [entries]);
+
+  const reportCloudError = useCallback((err: unknown) => {
+    const raw = err instanceof Error ? err.message : String(err);
+    let message = 'Cloud sync encountered an error. You can continue using local mode by signing out.';
+    let detail: string | undefined = raw;
+    try {
+      const parsed = JSON.parse(raw) as {
+        error?: string;
+        operationType?: string;
+        path?: string | null;
+      };
+      if (parsed?.error) {
+        detail = [parsed.operationType, parsed.path, parsed.error].filter(Boolean).join(' · ');
+        if (parsed.error.includes('Quota exceeded')) {
+          message =
+            'Cloud Firestore daily free-tier quota was reached. Sign out to keep studying offline in local guest mode.';
+        } else if (parsed.error.toLowerCase().includes('permission')) {
+          message =
+            'Cloud sync permission check failed. Sign out to continue locally, or sign back in with your verified Google account.';
+        } else {
+          message = parsed.error;
+        }
+      }
+    } catch {
+      // keep raw detail
+    }
+    setCloudError({ message, detail });
+  }, []);
 
   const showTransientStatus = useCallback((msg: string) => {
     setStatusMessage(msg);
@@ -124,11 +153,13 @@ export default function App() {
     if (!authReady) return;
 
     if (!user) {
+      setCloudError(null);
       clearLastSignedInUid();
       setEntries(loadGuestEntries());
       return;
     }
 
+    setCloudError(null);
     let cancelled = false;
     let seedingTriggered = false;
 
@@ -141,7 +172,7 @@ export default function App() {
     // Ensure profile in parallel without blocking cached snapshot delivery
     const profileReady = ensureUserProfile(user).catch((err) => {
       if (!cancelled) {
-        setFatalError(err instanceof Error ? err : new Error(String(err)));
+        reportCloudError(err);
       }
     });
 
@@ -172,7 +203,7 @@ export default function App() {
               starters.map((s) => ({ ...s }))
             ).catch((err) => {
               if (!cancelled) {
-                setFatalError(err instanceof Error ? err : new Error(String(err)));
+                reportCloudError(err);
               }
             });
           });
@@ -183,12 +214,13 @@ export default function App() {
           markSeededCloudForUser(user.uid);
         }
 
+        setCloudError(null);
         saveCloudCacheEntries(user.uid, cloudEntries);
         setEntries(cloudEntries);
       },
       (err) => {
         if (!cancelled) {
-          setFatalError(err);
+          reportCloudError(err);
         }
       }
     );
@@ -197,7 +229,7 @@ export default function App() {
       cancelled = true;
       unsubscribe();
     };
-  }, [authReady, user]);
+  }, [authReady, user, reportCloudError]);
 
   // Stop audio & clear timer on unmount
   useEffect(() => {
@@ -342,7 +374,7 @@ export default function App() {
       try {
         await updateCloudMastery(currentUser.uid, entryId, mastery);
       } catch (err) {
-        setFatalError(err instanceof Error ? err : new Error(String(err)));
+        reportCloudError(err);
       }
     } else {
       setEntries((prev) => {
@@ -353,7 +385,7 @@ export default function App() {
         return next;
       });
     }
-  }, []);
+  }, [reportCloudError]);
 
   const handleCycleMastery = useCallback(
     (entry: KotobaEntry) => {
@@ -373,7 +405,8 @@ export default function App() {
       try {
         await deleteCloudEntry(currentUser.uid, target.id);
       } catch (err) {
-        setFatalError(err instanceof Error ? err : new Error(String(err)));
+        reportCloudError(err);
+        return;
       }
     } else {
       setEntries((prev) => {
@@ -383,28 +416,33 @@ export default function App() {
       });
     }
     showTransientStatus(`Deleted "${target.kana}"`);
-  }, [deletingEntry, showTransientStatus]);
+  }, [deletingEntry, reportCloudError, showTransientStatus]);
 
   const handleImportParsedEntries = useCallback(
     async (parsedEntries: KotobaEntry[]) => {
       const currentUser = userRef.current;
       if (currentUser) {
-        await createCloudEntriesBatch(
-          currentUser.uid,
-          parsedEntries.map((e) => ({
-            id: e.id,
-            kana: e.kana,
-            romaji: e.romaji,
-            meaning: e.meaning,
-            usageContext: e.usageContext,
-            exampleJapanese: e.exampleJapanese,
-            exampleEnglish: e.exampleEnglish,
-            week: e.week,
-            category: e.category,
-            mastery: e.mastery,
-          }))
-        );
-        showTransientStatus(`Imported ${parsedEntries.length} words to cloud notebook`);
+        try {
+          const { addedCount, updatedCount } = await upsertCloudEntriesBatch(
+            currentUser.uid,
+            entriesRef.current,
+            parsedEntries.map((e) => ({
+              id: e.id,
+              kana: e.kana,
+              romaji: e.romaji,
+              meaning: e.meaning,
+              usageContext: e.usageContext,
+              exampleJapanese: e.exampleJapanese,
+              exampleEnglish: e.exampleEnglish,
+              week: e.week,
+              category: e.category,
+              mastery: e.mastery,
+            }))
+          );
+          showTransientStatus(`Imported ${addedCount} new, ${updatedCount} updated to cloud notebook`);
+        } catch (err) {
+          reportCloudError(err);
+        }
       } else {
         setEntries((prev) => {
           const { merged, addedCount, updatedCount } = mergeImportedEntries(prev, parsedEntries);
@@ -414,23 +452,29 @@ export default function App() {
         });
       }
     },
-    [showTransientStatus]
+    [reportCloudError, showTransientStatus]
   );
 
   const handleLoadStarterWords = useCallback(async () => {
     const starters = createStarterEntries();
     const currentUser = userRef.current;
     if (currentUser) {
-      await createCloudEntriesBatch(
-        currentUser.uid,
-        starters.map((s) => ({ ...s }))
-      );
+      try {
+        await upsertCloudEntriesBatch(
+          currentUser.uid,
+          entriesRef.current,
+          starters.map((s) => ({ ...s }))
+        );
+      } catch (err) {
+        reportCloudError(err);
+        return;
+      }
     } else {
       setEntries(starters);
       saveGuestEntries(starters);
     }
     showTransientStatus(`Loaded ${starters.length} starter words`);
-  }, [showTransientStatus]);
+  }, [reportCloudError, showTransientStatus]);
 
   const handleResetAllFilters = useCallback(() => {
     setSearchInput('');
@@ -457,6 +501,37 @@ export default function App() {
       />
 
       <main className="flex-1 max-w-[1200px] w-full mx-auto px-4 sm:px-6 py-4 sm:py-5 space-y-4">
+        {cloudError && (
+          <div
+            role="alert"
+            className="bg-[#2A1D1F] border border-[#5C3036] rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          >
+            <div className="space-y-1 min-w-0">
+              <p className="text-sm font-medium text-[#F5C2C0]">{cloudError.message}</p>
+              {cloudError.detail && (
+                <p className="text-xs text-[#C79A98] font-mono break-all">{cloudError.detail}</p>
+              )}
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {user && (
+                <button
+                  type="button"
+                  onClick={() => void handleSignOut()}
+                  className="px-3 py-1.5 text-xs font-medium rounded-lg bg-[#5C3036] hover:bg-[#703B42] text-white cursor-pointer"
+                >
+                  Sign Out (Local Mode)
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setCloudError(null)}
+                className="px-3 py-1.5 text-xs font-medium rounded-lg border border-[#5C3036] text-[#F5C2C0] hover:bg-[#3A2528] cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
         {activeView === 'notes' ? (
           <>
             <StudyToolbar

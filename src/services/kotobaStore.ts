@@ -262,6 +262,69 @@ export async function createCloudEntriesBatch(
   }
 }
 
+export async function upsertCloudEntriesBatch(
+  uid: string,
+  existingEntries: KotobaEntry[],
+  incomingEntries: Array<KotobaDraft & { id?: string }>
+): Promise<{ addedCount: number; updatedCount: number }> {
+  if (incomingEntries.length === 0) return { addedCount: 0, updatedCount: 0 };
+  const basePath = `users/${uid}/entries`;
+
+  const existingById = new Map<string, KotobaEntry>();
+  const existingByKana = new Map<string, string>();
+  for (const e of existingEntries) {
+    existingById.set(e.id, e);
+    existingByKana.set(e.kana.trim().toLowerCase(), e.id);
+  }
+
+  let addedCount = 0;
+  let updatedCount = 0;
+
+  try {
+    for (let i = 0; i < incomingEntries.length; i += 400) {
+      const chunk = incomingEntries.slice(i, i + 400);
+      const batch = writeBatch(db);
+      for (const item of chunk) {
+        const clean = sanitizeKotobaDraft(item);
+        const kanaKey = clean.kana.trim().toLowerCase();
+        const matchedId =
+          item.id && existingById.has(item.id) ? item.id : existingByKana.get(kanaKey);
+
+        if (matchedId && existingById.has(matchedId)) {
+          // Existing doc: use update() so immutable createdAt / id / ownerId pass Firestore rules
+          const ref = doc(db, 'users', uid, 'entries', matchedId);
+          batch.update(ref, {
+            kana: clean.kana,
+            romaji: clean.romaji,
+            meaning: clean.meaning,
+            usageContext: clean.usageContext,
+            exampleJapanese: clean.exampleJapanese,
+            exampleEnglish: clean.exampleEnglish,
+            week: clean.week,
+            category: clean.category,
+            mastery: clean.mastery ?? existingById.get(matchedId)!.mastery,
+            updatedAt: serverTimestamp(),
+          });
+          updatedCount += 1;
+        } else {
+          const entryId =
+            item.id && isValidEntryId(item.id) && !existingById.has(item.id)
+              ? item.id
+              : generateEntryId();
+          const ref = doc(db, 'users', uid, 'entries', entryId);
+          batch.set(ref, buildCreatePayload(uid, entryId, clean));
+          existingByKana.set(kanaKey, entryId);
+          addedCount += 1;
+        }
+      }
+      await batch.commit();
+    }
+    return { addedCount, updatedCount };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, basePath);
+  }
+}
+
 export async function updateCloudEntry(
   uid: string,
   entryId: string,
