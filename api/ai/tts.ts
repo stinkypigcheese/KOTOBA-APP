@@ -1,4 +1,84 @@
 import { GoogleGenAI } from '@google/genai';
+import { createHash } from 'node:crypto';
+import { get, put, type BlobAccessType } from '@vercel/blob';
+
+// ---- Permanent Vercel Blob audio cache ----
+// Bump this if the TTS model, voice style, or prompt changes so old clips are regenerated.
+const CACHE_VERSION = 'v1';
+
+// Default to a private store; set BLOB_ACCESS=public if your Blob store was created as public.
+let preferredAccess: BlobAccessType = process.env.BLOB_ACCESS === 'public' ? 'public' : 'private';
+
+function otherAccess(access: BlobAccessType): BlobAccessType {
+  return access === 'private' ? 'public' : 'private';
+}
+
+function isBlobCacheEnabled(): boolean {
+  return Boolean(process.env.BLOB_READ_WRITE_TOKEN || process.env.BLOB_STORE_ID);
+}
+
+function makeTtsBlobPath(text: string, voiceName: string): string {
+  const hash = createHash('sha256').update(`${CACHE_VERSION}|${voiceName}|${text}`).digest('hex');
+  return `tts/${CACHE_VERSION}/${voiceName}/${hash}.wav`;
+}
+
+async function tryGet(pathname: string, access: BlobAccessType) {
+  const result = await get(pathname, { access });
+  if (!result || result.statusCode !== 200) return null;
+  const bytes = new Uint8Array(await new Response(result.stream).arrayBuffer());
+  if (bytes.byteLength === 0) return null;
+  return { bytes, contentType: result.blob.contentType || 'audio/wav' };
+}
+
+/** Returns the permanently stored audio clip, or null if it hasn't been generated yet. */
+async function readCachedTts(
+  pathname: string
+): Promise<{ bytes: Uint8Array; contentType: string } | null> {
+  if (!isBlobCacheEnabled()) return null;
+  try {
+    return await tryGet(pathname, preferredAccess);
+  } catch (firstErr) {
+    // The store may have been created with the other access type; try once and remember it.
+    try {
+      const alt = otherAccess(preferredAccess);
+      const result = await tryGet(pathname, alt);
+      preferredAccess = alt;
+      return result;
+    } catch {
+      console.warn('Blob cache read failed:', firstErr);
+      return null;
+    }
+  }
+}
+
+/** Permanently stores a generated audio clip so every device can reuse it. */
+async function writeCachedTts(
+  pathname: string,
+  bytes: Uint8Array,
+  contentType: string
+): Promise<void> {
+  if (!isBlobCacheEnabled()) return;
+  const body = Buffer.from(bytes);
+  const options = {
+    addRandomSuffix: false,
+    allowOverwrite: true,
+    contentType,
+    cacheControlMaxAge: 31536000,
+  };
+  try {
+    await put(pathname, body, { ...options, access: preferredAccess });
+  } catch (firstErr) {
+    try {
+      const alt = otherAccess(preferredAccess);
+      await put(pathname, body, { ...options, access: alt });
+      preferredAccess = alt;
+    } catch {
+      console.warn('Blob cache write failed:', firstErr);
+    }
+  }
+}
+// ---- End Blob cache ----
+
 
 const ALLOWED_VOICES = new Set(['Kore', 'Zephyr', 'Puck', 'Charon', 'Fenrir']);
 // Prefer Flash-Lite TTS for lowest latency; automatically fall back to Flash TTS if rate-limited.
@@ -147,15 +227,35 @@ export async function GET(request: Request): Promise<Response> {
       return Response.json({ error: 'Text is too long for a single TTS request.' }, { status: 400 });
     }
 
+    const blobPath = makeTtsBlobPath(text, voiceName);
+
+    // 1. Permanent storage: reuse audio generated earlier on any device (survives redeploys).
+    const cached = await readCachedTts(blobPath);
+    if (cached) {
+      const body = Buffer.from(cached.bytes);
+      return new Response(body, {
+        status: 200,
+        headers: {
+          'Content-Type': cached.contentType,
+          'Content-Length': String(body.byteLength),
+          'X-Kotoba-Audio-Source': 'blob',
+          ...CACHE_HEADERS,
+        },
+      });
+    }
+
+    // 2. First time this word is requested: generate with Gemini, then store it permanently.
     const ai = getAiClient();
     const { audioBase64, mimeType } = await synthesizeWithGemini(ai, text, voiceName);
     const audioBytes = Buffer.from(audioBase64, 'base64');
+    await writeCachedTts(blobPath, audioBytes, mimeType);
 
     return new Response(audioBytes, {
       status: 200,
       headers: {
         'Content-Type': mimeType,
         'Content-Length': String(audioBytes.byteLength),
+        'X-Kotoba-Audio-Source': 'gemini',
         ...CACHE_HEADERS,
       },
     });
