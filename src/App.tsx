@@ -13,7 +13,7 @@ import { EditEntryModal } from './components/EditEntryModal';
 import { NotesView } from './components/NotesView';
 import { StudyToolbar } from './components/StudyToolbar';
 import { TopBar } from './components/TopBar';
-import { auth, signInWithGoogle, signOutUser } from './firebase';
+import { auth, completeRedirectSignIn, signInWithGoogle, signOutUser } from './firebase';
 import { useDebouncedValue } from './hooks/useDebouncedValue';
 import { playJapaneseAudio, stopAllAudio } from './services/audioService';
 import {
@@ -141,6 +141,13 @@ export default function App() {
 
   // Listen to Firebase Auth state silently in the background
   useEffect(() => {
+    void completeRedirectSignIn().catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      setCloudError({
+        message: 'Could not complete Google Sign-In.',
+        detail: msg,
+      });
+    });
     const unsub = onAuthStateChanged(auth, (nextUser) => {
       setUser(nextUser);
       setAuthReady(true);
@@ -281,13 +288,24 @@ export default function App() {
   // Auth handlers
   const handleSignIn = useCallback(async () => {
     setAuthLoading(true);
+    setCloudError(null);
     try {
-      await signInWithGoogle();
-      showTransientStatus('Signed in with Google');
+      const signedInUser = await signInWithGoogle();
+      if (signedInUser) {
+        showTransientStatus('Signed in with Google');
+      }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Sign-in cancelled.';
-      if (!msg.includes('popup-closed-by-user')) {
-        showTransientStatus('Could not complete Google Sign-In');
+      const msg = err instanceof Error ? err.message : String(err);
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code)
+          : '';
+      if (!msg.includes('popup-closed-by-user') && !msg.includes('cancelled-popup-request')) {
+        const hint =
+          code === 'auth/unauthorized-domain'
+            ? `Domain "${window.location.hostname}" is not in Firebase Authorized Domains.`
+            : 'Could not complete Google Sign-In.';
+        setCloudError({ message: hint, detail: code || msg });
       }
     } finally {
       setAuthLoading(false);
