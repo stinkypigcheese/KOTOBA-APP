@@ -1,0 +1,163 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable hardened primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isSignedIn()
+        && request.auth.uid == userId
+        && request.auth.token.email_verified == true;
+    }
+
+    // Validation Blueprints (verbatim bounds from firebase-blueprint.json)
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'createdAt', 'updatedAt'])
+        && data.uid is string
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && data.displayName is string
+        && data.displayName.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidKotobaEntry(data, userId, entryId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'kana', 'romaji', 'meaning', 'usageContext',
+          'exampleJapanese', 'exampleEnglish', 'week', 'category', 'mastery',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'kana', 'romaji', 'meaning', 'usageContext',
+          'exampleJapanese', 'exampleEnglish', 'week', 'category', 'mastery',
+          'createdAt', 'updatedAt'
+        ])
+        && data.id is string
+        && isValidId(data.id)
+        && data.id == entryId
+        && data.ownerId is string
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.kana is string
+        && data.kana.size() >= 1
+        && data.kana.size() <= 160
+        && data.romaji is string
+        && data.romaji.size() >= 1
+        && data.romaji.size() <= 200
+        && data.meaning is string
+        && data.meaning.size() >= 1
+        && data.meaning.size() <= 240
+        && data.usageContext is string
+        && data.usageContext.size() <= 500
+        && data.exampleJapanese is string
+        && data.exampleJapanese.size() <= 320
+        && data.exampleEnglish is string
+        && data.exampleEnglish.size() <= 320
+        && data.week is string
+        && data.week.size() >= 1
+        && data.week.size() <= 60
+        && data.category is string
+        && data.category.size() >= 1
+        && data.category.size() <= 60
+        && data.mastery is string
+        && data.mastery in ['New', 'Review', 'Mastered']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Collection 1: Private User Notebook Profile
+    match /users/{userId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']);
+
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId);
+
+      // Collection 2: User's Personal Kotoba Vocabulary Entries
+      match /entries/{entryId} {
+        allow get: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(entryId)
+          && existing().ownerId == request.auth.uid
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        // Secure List Query without get()/exists() cost explosion
+        allow list: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && existing().ownerId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(entryId)
+          && isValidKotobaEntry(incoming(), userId, entryId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(entryId)
+          && isValidKotobaEntry(incoming(), userId, entryId)
+          && existing().ownerId == request.auth.uid
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action 1: Mastery-only active recall update
+            incoming().diff(existing()).affectedKeys().hasOnly(['mastery', 'updatedAt'])
+            ||
+            // Action 2: Full note edit by verified owner
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'kana', 'romaji', 'meaning', 'usageContext',
+              'exampleJapanese', 'exampleEnglish', 'week', 'category', 'mastery', 'updatedAt'
+            ])
+          )
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(entryId)
+          && existing().ownerId == request.auth.uid
+          && exists(/databases/$(database)/documents/users/$(userId));
+      }
+    }
+  }
+}
