@@ -278,10 +278,11 @@ async function loadOrFetchClip(
   }
 
   const fetchPromise = (async () => {
-    const response = await fetch('/api/ai/tts', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: spokenText, voiceName }),
+    const params = new URLSearchParams({ text: spokenText, voice: voiceName });
+    // Use GET with credentials: 'omit' so Vercel's Edge CDN caches the binary WAV across all devices.
+    const response = await fetch(`/api/ai/tts?${params.toString()}`, {
+      method: 'GET',
+      credentials: 'omit',
     });
 
     if (!response.ok) {
@@ -289,16 +290,28 @@ async function loadOrFetchClip(
       throw new Error(data.error || `TTS request failed (${response.status})`);
     }
 
-    const data = (await response.json()) as { audioBase64?: string; mimeType?: string };
-    if (!data.audioBase64) {
-      throw new Error('No audio returned from Gemini TTS');
+    const contentType = response.headers.get('content-type') || 'audio/wav';
+    let buffer: ArrayBuffer;
+    let mimeType: string;
+
+    if (contentType.includes('application/json')) {
+      const data = (await response.json()) as { audioBase64?: string; mimeType?: string };
+      if (!data.audioBase64) {
+        throw new Error('No audio returned from Gemini TTS');
+      }
+      buffer = base64ToArrayBuffer(data.audioBase64);
+      mimeType = data.mimeType || 'audio/wav';
+    } else {
+      buffer = await response.arrayBuffer();
+      if (buffer.byteLength === 0) {
+        throw new Error('Empty audio returned from Gemini TTS');
+      }
+      mimeType = contentType.split(';')[0].trim() || 'audio/wav';
     }
 
-    const buffer = base64ToArrayBuffer(data.audioBase64);
-    const mimeType = data.mimeType || 'audio/wav';
     const clip = { buffer, mimeType };
 
-    // Always store into L1 + L2 IndexedDB so the API is never called twice for the same word
+    // Always store into L1 + L2 IndexedDB so the API is never called twice on this device
     rawBufferCache.set(cacheKey, clip);
     void writeClipToIdb(cacheKey, buffer, mimeType);
 

@@ -90,7 +90,7 @@ app.get('/api/health', (_req, res) => {
 
 // Natural Japanese Audio (Gemini TTS)
 const ALLOWED_VOICES = new Set(['Kore', 'Zephyr', 'Puck', 'Charon', 'Fenrir']);
-const TTS_MODELS = ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'] as const;
+const TTS_MODELS = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'] as const;
 
 function isRateLimitError(err: unknown): boolean {
   const raw = err instanceof Error ? err.message : String(err);
@@ -100,6 +100,89 @@ function isRateLimitError(err: unknown): boolean {
       : NaN;
   return statusCandidate === 429 || raw.includes('RESOURCE_EXHAUSTED');
 }
+
+async function generateTtsAudio(
+  text: string,
+  voiceName: string
+): Promise<{ audioBase64: string; mimeType: string }> {
+  const ai = getAiClient();
+  let lastErr: unknown;
+
+  for (let i = 0; i < TTS_MODELS.length; i++) {
+    const model = TTS_MODELS[i];
+    try {
+      const interaction = await withRetry(() =>
+        ai.interactions.create({
+          model,
+          store: false,
+          input: [
+            {
+              type: 'user_input',
+              content: [
+                {
+                  type: 'text',
+                  text,
+                  annotations: [
+                    {
+                      type: 'speech_metadata',
+                      style: 'clear, natural standard Japanese pronunciation, spoken once',
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+          response_format: { type: 'audio' },
+          generation_config: {
+            speech_config: [{ voice: voiceName }],
+          },
+        })
+      );
+      const audioBase64 = interaction.output_audio?.data;
+      const mimeType = interaction.output_audio?.mime_type || 'audio/wav';
+      if (audioBase64) {
+        return { audioBase64, mimeType };
+      }
+      throw Object.assign(new Error('Gemini TTS did not return audio data.'), { status: 502 });
+    } catch (err) {
+      lastErr = err;
+      if (isRateLimitError(err) && i < TTS_MODELS.length - 1) {
+        console.warn(`TTS model ${model} rate-limited, falling back to ${TTS_MODELS[i + 1]}`);
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  throw lastErr;
+}
+
+app.get('/api/ai/tts', async (req, res) => {
+  try {
+    const text = typeof req.query?.text === 'string' ? req.query.text.trim() : '';
+    const requestedVoice = typeof req.query?.voice === 'string' ? req.query.voice : 'Kore';
+    const voiceName = ALLOWED_VOICES.has(requestedVoice) ? requestedVoice : 'Kore';
+
+    if (!text) {
+      res.status(400).json({ error: 'Text is required for speech generation.' });
+      return;
+    }
+    if (text.length > 500) {
+      res.status(400).json({ error: 'Text is too long for a single TTS request.' });
+      return;
+    }
+
+    const { audioBase64, mimeType } = await generateTtsAudio(text, voiceName);
+    const audioBytes = Buffer.from(audioBase64, 'base64');
+    res.setHeader('Content-Type', mimeType);
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.send(audioBytes);
+  } catch (err) {
+    const { status, message } = getErrorStatusAndMessage(err);
+    console.error('Error in GET /api/ai/tts:', err);
+    res.status(status).json({ error: message });
+  }
+});
 
 app.post('/api/ai/tts', async (req, res) => {
   try {
@@ -116,64 +199,11 @@ app.post('/api/ai/tts', async (req, res) => {
       return;
     }
 
-    const ai = getAiClient();
-    let audioBase64: string | undefined;
-    let mimeType = 'audio/wav';
-    let lastErr: unknown;
-
-    for (let i = 0; i < TTS_MODELS.length; i++) {
-      const model = TTS_MODELS[i];
-      try {
-        const interaction = await withRetry(() =>
-          ai.interactions.create({
-            model,
-            store: false,
-            input: [
-              {
-                type: 'user_input',
-                content: [
-                  {
-                    type: 'text',
-                    text,
-                    annotations: [
-                      {
-                        type: 'speech_metadata',
-                        style: 'clear, natural standard Japanese pronunciation, spoken once',
-                      },
-                    ],
-                  },
-                ],
-              },
-            ],
-            response_format: { type: 'audio' },
-            generation_config: {
-              speech_config: [{ voice: voiceName }],
-            },
-          })
-        );
-        audioBase64 = interaction.output_audio?.data;
-        mimeType = interaction.output_audio?.mime_type || 'audio/wav';
-        break;
-      } catch (err) {
-        lastErr = err;
-        if (isRateLimitError(err) && i < TTS_MODELS.length - 1) {
-          console.warn(`TTS model ${model} rate-limited, falling back to ${TTS_MODELS[i + 1]}`);
-          continue;
-        }
-        throw err;
-      }
-    }
-
-    if (!audioBase64) {
-      if (lastErr) throw lastErr;
-      res.status(502).json({ error: 'Gemini TTS did not return audio data.' });
-      return;
-    }
-
+    const { audioBase64, mimeType } = await generateTtsAudio(text, voiceName);
     res.json({ audioBase64, mimeType });
   } catch (err) {
     const { status, message } = getErrorStatusAndMessage(err);
-    console.error('Error in /api/ai/tts:', err);
+    console.error('Error in POST /api/ai/tts:', err);
     res.status(status).json({ error: message });
   }
 });

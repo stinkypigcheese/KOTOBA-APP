@@ -1,7 +1,17 @@
 import { GoogleGenAI } from '@google/genai';
 
 const ALLOWED_VOICES = new Set(['Kore', 'Zephyr', 'Puck', 'Charon', 'Fenrir']);
-const TTS_MODELS = ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'] as const;
+// Prefer Flash-Lite TTS for lowest latency; automatically fall back to Flash TTS if rate-limited.
+const TTS_MODELS = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'] as const;
+
+const CACHE_HEADERS = {
+  'Cache-Control': 'public, max-age=31536000, s-maxage=31536000, immutable',
+  'CDN-Cache-Control': 'public, s-maxage=31536000, immutable',
+  'Vercel-CDN-Cache-Control': 'public, s-maxage=31536000, immutable',
+};
+
+let cachedClient: GoogleGenAI | null = null;
+let cachedApiKey: string | undefined;
 
 function getAiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -11,7 +21,11 @@ function getAiClient(): GoogleGenAI {
       { status: 500 }
     );
   }
-  return new GoogleGenAI({
+  if (cachedClient && cachedApiKey === apiKey) {
+    return cachedClient;
+  }
+  cachedApiKey = apiKey;
+  cachedClient = new GoogleGenAI({
     apiKey,
     apiVersion: 'v1beta',
     httpOptions: {
@@ -20,6 +34,7 @@ function getAiClient(): GoogleGenAI {
       },
     },
   });
+  return cachedClient;
 }
 
 function isRateLimitError(err: unknown): boolean {
@@ -105,7 +120,6 @@ async function synthesizeWithGemini(
       throw Object.assign(new Error('Gemini TTS did not return audio data.'), { status: 502 });
     } catch (err) {
       lastErr = err;
-      // If rate-limited on the primary model, fall back to the next TTS model
       if (isRateLimitError(err) && i < TTS_MODELS.length - 1) {
         console.warn(`TTS model ${model} rate-limited, falling back to ${TTS_MODELS[i + 1]}`);
         continue;
@@ -115,6 +129,44 @@ async function synthesizeWithGemini(
   }
 
   throw lastErr;
+}
+
+// Fast CDN-cacheable GET endpoint returning raw binary audio/wav.
+// Once generated on any device, Vercel's Edge CDN serves the cached audio to all devices in ~30-80ms.
+export async function GET(request: Request): Promise<Response> {
+  try {
+    const url = new URL(request.url);
+    const text = (url.searchParams.get('text') || '').trim();
+    const requestedVoice = url.searchParams.get('voice') || 'Kore';
+    const voiceName = ALLOWED_VOICES.has(requestedVoice) ? requestedVoice : 'Kore';
+
+    if (!text) {
+      return Response.json({ error: 'Text is required for speech generation.' }, { status: 400 });
+    }
+    if (text.length > 500) {
+      return Response.json({ error: 'Text is too long for a single TTS request.' }, { status: 400 });
+    }
+
+    const ai = getAiClient();
+    const { audioBase64, mimeType } = await synthesizeWithGemini(ai, text, voiceName);
+    const audioBytes = Buffer.from(audioBase64, 'base64');
+
+    return new Response(audioBytes, {
+      status: 200,
+      headers: {
+        'Content-Type': mimeType,
+        'Content-Length': String(audioBytes.byteLength),
+        ...CACHE_HEADERS,
+      },
+    });
+  } catch (err) {
+    const { status, message } = getErrorStatusAndMessage(err);
+    console.error('Error in GET /api/ai/tts:', err);
+    return Response.json(
+      { error: message },
+      { status, headers: { 'Cache-Control': 'no-store' } }
+    );
+  }
 }
 
 export async function POST(request: Request): Promise<Response> {
@@ -141,7 +193,7 @@ export async function POST(request: Request): Promise<Response> {
     return Response.json({ audioBase64, mimeType });
   } catch (err) {
     const { status, message } = getErrorStatusAndMessage(err);
-    console.error('Error in /api/ai/tts:', err);
+    console.error('Error in POST /api/ai/tts:', err);
     return Response.json({ error: message }, { status });
   }
 }
