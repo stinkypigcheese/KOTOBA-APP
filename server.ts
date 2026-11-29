@@ -93,6 +93,7 @@ app.get('/api/health', (_req, res) => {
 // Natural Japanese Audio (Gemini TTS)
 const ALLOWED_VOICES = new Set(['Kore', 'Zephyr', 'Puck', 'Charon', 'Fenrir']);
 const TTS_MODELS = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'] as const;
+const modelCooldownUntil = new Map<string, number>();
 
 function isRateLimitError(err: unknown): boolean {
   const raw = err instanceof Error ? err.message : String(err);
@@ -103,15 +104,30 @@ function isRateLimitError(err: unknown): boolean {
   return statusCandidate === 429 || raw.includes('RESOURCE_EXHAUSTED');
 }
 
+function recordModelCooldown(model: string, err: unknown): void {
+  const raw = err instanceof Error ? err.message : String(err);
+  const match = raw.match(/"retryDelay"\s*:\s*"(\d+)s"/);
+  const parsedSec = match ? Number(match[1]) : 60;
+  const clampedSec = Math.min(600, Math.max(30, Number.isFinite(parsedSec) ? parsedSec : 60));
+  modelCooldownUntil.set(model, Date.now() + clampedSec * 1000);
+}
+
 async function generateTtsAudio(
   text: string,
   voiceName: string
 ): Promise<{ audioBase64: string; mimeType: string }> {
   const ai = getAiClient();
+  const now = Date.now();
   let lastErr: unknown;
+  let triedAny = false;
 
   for (let i = 0; i < TTS_MODELS.length; i++) {
     const model = TTS_MODELS[i];
+    if ((modelCooldownUntil.get(model) ?? 0) > now) {
+      continue;
+    }
+
+    triedAny = true;
     try {
       const interaction = await withRetry(() =>
         ai.interactions.create({
@@ -143,19 +159,26 @@ async function generateTtsAudio(
       const audioBase64 = interaction.output_audio?.data;
       const mimeType = interaction.output_audio?.mime_type || 'audio/wav';
       if (audioBase64) {
+        modelCooldownUntil.delete(model);
         return { audioBase64, mimeType };
       }
       throw Object.assign(new Error('Gemini TTS did not return audio data.'), { status: 502 });
     } catch (err) {
       lastErr = err;
-      if (isRateLimitError(err) && i < TTS_MODELS.length - 1) {
-        console.warn(`TTS model ${model} rate-limited, falling back to ${TTS_MODELS[i + 1]}`);
-        continue;
+      if (isRateLimitError(err)) {
+        recordModelCooldown(model, err);
+        if (i < TTS_MODELS.length - 1) {
+          console.warn(`TTS model ${model} rate-limited, falling back to ${TTS_MODELS[i + 1]}`);
+          continue;
+        }
       }
       throw err;
     }
   }
 
+  if (!triedAny) {
+    throw Object.assign(new Error('Gemini API rate limit reached (cooldown active).'), { status: 429 });
+  }
   throw lastErr;
 }
 
@@ -164,6 +187,7 @@ app.get('/api/ai/tts', async (req, res) => {
     const text = typeof req.query?.text === 'string' ? req.query.text.trim() : '';
     const requestedVoice = typeof req.query?.voice === 'string' ? req.query.voice : 'Kore';
     const voiceName = ALLOWED_VOICES.has(requestedVoice) ? requestedVoice : 'Kore';
+    const cacheOnly = req.query?.cacheOnly === '1';
 
     if (!text) {
       res.status(400).json({ error: 'Text is required for speech generation.' });
@@ -171,6 +195,10 @@ app.get('/api/ai/tts', async (req, res) => {
     }
     if (text.length > 500) {
       res.status(400).json({ error: 'Text is too long for a single TTS request.' });
+      return;
+    }
+    if (cacheOnly) {
+      res.status(204).end();
       return;
     }
 

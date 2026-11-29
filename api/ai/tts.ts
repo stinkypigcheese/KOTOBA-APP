@@ -1,6 +1,7 @@
 import { GoogleGenAI } from '@google/genai';
 import { createHash } from 'node:crypto';
-import { get, put, type BlobAccessType } from '@vercel/blob';
+import { BlobAccessError, get, put, type BlobAccessType } from '@vercel/blob';
+import { waitUntil } from '@vercel/functions';
 
 // ---- Permanent Vercel Blob audio cache ----
 // Bump this if the TTS model, voice style, or prompt changes so old clips are regenerated.
@@ -22,32 +23,42 @@ function makeTtsBlobPath(text: string, voiceName: string): string {
   return `tts/${CACHE_VERSION}/${voiceName}/${hash}.wav`;
 }
 
-async function tryGet(pathname: string, access: BlobAccessType) {
-  const result = await get(pathname, { access });
-  if (!result || result.statusCode !== 200) return null;
-  const bytes = new Uint8Array(await new Response(result.stream).arrayBuffer());
-  if (bytes.byteLength === 0) return null;
-  return { bytes, contentType: result.blob.contentType || 'audio/wav' };
+interface BlobStreamHit {
+  stream: ReadableStream<Uint8Array>;
+  contentType: string;
+  size: number | null;
 }
 
-/** Returns the permanently stored audio clip, or null if it hasn't been generated yet. */
-async function readCachedTts(
-  pathname: string
-): Promise<{ bytes: Uint8Array; contentType: string } | null> {
+async function tryGetStream(pathname: string, access: BlobAccessType): Promise<BlobStreamHit | null> {
+  const result = await get(pathname, { access });
+  if (!result || result.statusCode !== 200 || !result.stream) return null;
+  return {
+    stream: result.stream,
+    contentType: result.blob.contentType || 'audio/wav',
+    size: typeof result.blob.size === 'number' && result.blob.size > 0 ? result.blob.size : null,
+  };
+}
+
+/** Returns a direct ReadableStream for the permanently stored audio clip, or null if not cached. */
+async function readCachedTtsStream(pathname: string): Promise<BlobStreamHit | null> {
   if (!isBlobCacheEnabled()) return null;
   try {
-    return await tryGet(pathname, preferredAccess);
+    return await tryGetStream(pathname, preferredAccess);
   } catch (firstErr) {
-    // The store may have been created with the other access type; try once and remember it.
-    try {
-      const alt = otherAccess(preferredAccess);
-      const result = await tryGet(pathname, alt);
-      preferredAccess = alt;
-      return result;
-    } catch {
-      console.warn('Blob cache read failed:', firstErr);
-      return null;
+    // Only retry with the alternate access mode when the store access type mismatches.
+    if (firstErr instanceof BlobAccessError) {
+      try {
+        const alt = otherAccess(preferredAccess);
+        const result = await tryGetStream(pathname, alt);
+        preferredAccess = alt;
+        return result;
+      } catch (secondErr) {
+        console.warn('Blob cache read failed after access fallback:', secondErr);
+        return null;
+      }
     }
+    console.warn('Blob cache read failed:', firstErr);
+    return null;
   }
 }
 
@@ -68,21 +79,28 @@ async function writeCachedTts(
   try {
     await put(pathname, body, { ...options, access: preferredAccess });
   } catch (firstErr) {
-    try {
-      const alt = otherAccess(preferredAccess);
-      await put(pathname, body, { ...options, access: alt });
-      preferredAccess = alt;
-    } catch {
-      console.warn('Blob cache write failed:', firstErr);
+    if (firstErr instanceof BlobAccessError) {
+      try {
+        const alt = otherAccess(preferredAccess);
+        await put(pathname, body, { ...options, access: alt });
+        preferredAccess = alt;
+        return;
+      } catch (secondErr) {
+        console.warn('Blob cache write failed after access fallback:', secondErr);
+        return;
+      }
     }
+    console.warn('Blob cache write failed:', firstErr);
   }
 }
 // ---- End Blob cache ----
 
-
 const ALLOWED_VOICES = new Set(['Kore', 'Zephyr', 'Puck', 'Charon', 'Fenrir']);
 // Prefer Flash-Lite TTS for lowest latency; automatically fall back to Flash TTS if rate-limited.
 const TTS_MODELS = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'] as const;
+
+// In-memory per-model cooldown so warm instances skip rate-limited models in 0ms instead of waiting on 429s.
+const modelCooldownUntil = new Map<string, number>();
 
 const CACHE_HEADERS = {
   'Cache-Control': 'public, max-age=31536000, s-maxage=31536000, immutable',
@@ -128,6 +146,15 @@ function isRateLimitError(err: unknown): boolean {
   return statusCandidate === 429 || raw.includes('RESOURCE_EXHAUSTED');
 }
 
+function recordModelCooldown(model: string, err: unknown): void {
+  const raw = err instanceof Error ? err.message : String(err);
+  // Look for Google's retryDelay (e.g. "retryDelay":"21s" or "65826s") and clamp to 30s..10m.
+  const match = raw.match(/"retryDelay"\s*:\s*"(\d+)s"/);
+  const parsedSec = match ? Number(match[1]) : 60;
+  const clampedSec = Math.min(600, Math.max(30, Number.isFinite(parsedSec) ? parsedSec : 60));
+  modelCooldownUntil.set(model, Date.now() + clampedSec * 1000);
+}
+
 function getErrorStatusAndMessage(err: unknown): { status: number; message: string } {
   const raw = err instanceof Error ? err.message : String(err);
   const statusCandidate =
@@ -161,10 +188,18 @@ async function synthesizeWithGemini(
   text: string,
   voiceName: string
 ): Promise<{ audioBase64: string; mimeType: string }> {
+  const now = Date.now();
   let lastErr: unknown;
+  let triedAny = false;
 
   for (let i = 0; i < TTS_MODELS.length; i++) {
     const model = TTS_MODELS[i];
+    const cooldownEnd = modelCooldownUntil.get(model) ?? 0;
+    if (cooldownEnd > now) {
+      continue;
+    }
+
+    triedAny = true;
     try {
       const interaction = await ai.interactions.create({
         model,
@@ -194,6 +229,7 @@ async function synthesizeWithGemini(
 
       const audio = interaction.output_audio;
       if (audio?.data) {
+        modelCooldownUntil.delete(model);
         return {
           audioBase64: audio.data,
           mimeType: audio.mime_type || 'audio/wav',
@@ -202,25 +238,35 @@ async function synthesizeWithGemini(
       throw Object.assign(new Error('Gemini TTS did not return audio data.'), { status: 502 });
     } catch (err) {
       lastErr = err;
-      if (isRateLimitError(err) && i < TTS_MODELS.length - 1) {
-        console.warn(`TTS model ${model} rate-limited, falling back to ${TTS_MODELS[i + 1]}`);
-        continue;
+      if (isRateLimitError(err)) {
+        recordModelCooldown(model, err);
+        if (i < TTS_MODELS.length - 1) {
+          console.warn(`TTS model ${model} rate-limited, falling back to ${TTS_MODELS[i + 1]}`);
+          continue;
+        }
       }
       throw err;
     }
   }
 
+  if (!triedAny) {
+    throw Object.assign(
+      new Error('Gemini API rate limit reached (cooldown active).'),
+      { status: 429 }
+    );
+  }
   throw lastErr;
 }
 
 // Fast CDN-cacheable GET endpoint returning raw binary audio/wav.
-// Once generated on any device, Vercel's Edge CDN serves the cached audio to all devices in ~30-80ms.
+// Supports ?cacheOnly=1 for free, zero-quota background preloading of already-saved Blob clips.
 export async function GET(request: Request): Promise<Response> {
   try {
     const url = new URL(request.url);
     const text = (url.searchParams.get('text') || '').trim();
     const requestedVoice = url.searchParams.get('voice') || 'Kore';
     const voiceName = ALLOWED_VOICES.has(requestedVoice) ? requestedVoice : 'Kore';
+    const cacheOnly = url.searchParams.get('cacheOnly') === '1';
 
     if (!text) {
       return Response.json({ error: 'Text is required for speech generation.' }, { status: 400 });
@@ -231,26 +277,34 @@ export async function GET(request: Request): Promise<Response> {
 
     const blobPath = makeTtsBlobPath(text, voiceName);
 
-    // 1. Permanent storage: reuse audio generated earlier on any device (survives redeploys).
-    const cached = await readCachedTts(blobPath);
+    // 1. Permanent storage: stream directly from Vercel Blob without double-buffering in memory.
+    const cached = await readCachedTtsStream(blobPath);
     if (cached) {
-      const body = Buffer.from(cached.bytes);
-      return new Response(body, {
-        status: 200,
-        headers: {
-          'Content-Type': cached.contentType,
-          'Content-Length': String(body.byteLength),
-          'X-Kotoba-Audio-Source': 'blob',
-          ...CACHE_HEADERS,
-        },
+      const headers: Record<string, string> = {
+        'Content-Type': cached.contentType,
+        'X-Kotoba-Audio-Source': 'blob',
+        ...CACHE_HEADERS,
+      };
+      if (cached.size !== null) {
+        headers['Content-Length'] = String(cached.size);
+      }
+      return new Response(cached.stream, { status: 200, headers });
+    }
+
+    // 2. For background preloading (?cacheOnly=1), never spend Gemini quota—return 204 immediately.
+    if (cacheOnly) {
+      return new Response(null, {
+        status: 204,
+        headers: { 'Cache-Control': 'no-store' },
       });
     }
 
-    // 2. First time this word is requested: generate with Gemini, then store it permanently.
+    // 3. First time this word is requested: generate with Gemini, return immediately, and persist to Blob in background.
     const ai = getAiClient();
     const { audioBase64, mimeType } = await synthesizeWithGemini(ai, text, voiceName);
     const audioBytes = Buffer.from(audioBase64, 'base64');
-    await writeCachedTts(blobPath, audioBytes, mimeType);
+
+    waitUntil(writeCachedTts(blobPath, audioBytes, mimeType));
 
     return new Response(audioBytes, {
       status: 200,
@@ -289,8 +343,16 @@ export async function POST(request: Request): Promise<Response> {
       return Response.json({ error: 'Text is too long for a single TTS request.' }, { status: 400 });
     }
 
+    const blobPath = makeTtsBlobPath(text, voiceName);
+    const cached = await readCachedTtsStream(blobPath);
+    if (cached) {
+      const buf = Buffer.from(await new Response(cached.stream).arrayBuffer());
+      return Response.json({ audioBase64: buf.toString('base64'), mimeType: cached.contentType });
+    }
+
     const ai = getAiClient();
     const { audioBase64, mimeType } = await synthesizeWithGemini(ai, text, voiceName);
+    waitUntil(writeCachedTts(blobPath, Buffer.from(audioBase64, 'base64'), mimeType));
 
     return Response.json({ audioBase64, mimeType });
   } catch (err) {

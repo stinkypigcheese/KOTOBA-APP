@@ -10,7 +10,9 @@ import {
   Volume2,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
+import { preloadJapaneseAudio } from '../services/audioService';
 import type { KotobaEntry, MasteryLevel, QuizStyle } from '../types/kotoba';
+import { getNextPreloadTexts } from '../utils/audioUtils';
 import { computeSessionProgress } from '../utils/kotobaLogic';
 
 interface FlashcardViewProps {
@@ -69,6 +71,31 @@ export default function FlashcardView({
   const currentCard = deck[currentIndex] ?? null;
   const completedCount = gotItCount + stillLearningCount;
   const progressPercent = computeSessionProgress(completedCount, deck.length);
+
+  // Free zero-quota lookahead: silently warms local IndexedDB from already-saved Vercel Blob clips
+  useEffect(() => {
+    if (sessionComplete || deck.length === 0) return;
+
+    let cancelled = false;
+    const upcomingTexts = getNextPreloadTexts(deck, currentIndex, 3);
+    const currentKana = deck[currentIndex]?.kana;
+    const queue = currentKana
+      ? [currentKana, ...upcomingTexts.filter((t) => t !== currentKana)]
+      : upcomingTexts;
+
+    const runPreload = async () => {
+      for (const text of queue) {
+        if (cancelled) return;
+        await preloadJapaneseAudio(text);
+      }
+    };
+
+    void runPreload();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [deck, currentIndex, sessionComplete]);
 
   // Keyboard shortcut: Space to flip card
   useEffect(() => {

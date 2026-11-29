@@ -197,6 +197,24 @@ function attachFirstTapUnlockListeners(): void {
 }
 
 attachFirstTapUnlockListeners();
+// Eagerly open IndexedDB on startup so the first Play tap doesn't wait on DB initialization.
+void openAudioDb();
+
+const TTS_FETCH_TIMEOUT_MS = 8000;
+
+async function fetchWithTimeout(url: string, timeoutMs = TTS_FETCH_TIMEOUT_MS): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      method: 'GET',
+      credentials: 'omit',
+      signal: controller.signal,
+    });
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
 
 // --- Immediate Stop / Interruption ---
 
@@ -280,10 +298,7 @@ async function loadOrFetchClip(
   const fetchPromise = (async () => {
     const params = new URLSearchParams({ text: spokenText, voice: voiceName });
     // Use GET with credentials: 'omit' so Vercel's Edge CDN caches the binary WAV across all devices.
-    const response = await fetch(`/api/ai/tts?${params.toString()}`, {
-      method: 'GET',
-      credentials: 'omit',
-    });
+    const response = await fetchWithTimeout(`/api/ai/tts?${params.toString()}`);
 
     if (!response.ok) {
       const data = (await response.json().catch(() => ({}))) as { error?: string };
@@ -528,15 +543,15 @@ export async function playJapaneseAudio(
 }
 
 /**
- * Silently fetches and caches Gemini TTS audio in IndexedDB in the background (used by Flashcards lookahead).
- * Never plays audio, never interrupts active playback, and silently no-ops offline or on error.
+ * Silently preloads ALREADY-CACHED Vercel Blob audio (?cacheOnly=1) into local IndexedDB.
+ * Never calls Gemini, uses zero API quota, never plays audio, and quietly no-ops on cache miss (204).
  */
 export async function preloadJapaneseAudio(rawText: string, voiceName = 'Kore'): Promise<void> {
   const spokenText = extractSpokenJapanese(rawText);
   const cacheKey = makeAudioCacheKey(rawText, voiceName);
   if (!spokenText || !cacheKey) return;
 
-  if (rawBufferCache.has(cacheKey)) return;
+  if (rawBufferCache.has(cacheKey) || inFlightFetches.has(cacheKey)) return;
 
   try {
     const idbClip = await readClipFromIdb(cacheKey);
@@ -549,8 +564,21 @@ export async function preloadJapaneseAudio(rawText: string, voiceName = 'Kore'):
       return;
     }
 
-    await loadOrFetchClip(spokenText, cacheKey, voiceName);
+    const params = new URLSearchParams({ text: spokenText, voice: voiceName, cacheOnly: '1' });
+    const response = await fetchWithTimeout(`/api/ai/tts?${params.toString()}`, 5000);
+    if (response.status === 204 || !response.ok) {
+      return;
+    }
+
+    const buffer = await response.arrayBuffer();
+    if (buffer.byteLength === 0) return;
+    const contentType = response.headers.get('content-type') || 'audio/wav';
+    const mimeType = contentType.split(';')[0].trim() || 'audio/wav';
+    const clip = { buffer, mimeType };
+
+    rawBufferCache.set(cacheKey, clip);
+    void writeClipToIdb(cacheKey, buffer, mimeType);
   } catch {
-    // Silent background preload: swallow network/API errors quietly
+    // Silent background preload: swallow network errors quietly
   }
 }
